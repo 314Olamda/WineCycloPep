@@ -1,0 +1,25 @@
+# Wine CycloPep — Streamlit app requirements
+# Install with: pip install -r requirements_app.txt
+# (On share.streamlit.io, point the app's "requirements file" setting at this file.)
+
+streamlit>=1.30
+numpy
+scipy
+pandas
+
+# Bruker .d support (wine_cyclopep.py loader path)
+alphatims
+
+# mzML support — Thermo .raw or any other vendor, after conversion to mzML
+# (wine_cyclopep_mzml.py loader path)
+pyteomics
+psims
+lxml
+
+# 3D conformer generation (optional but recommended — pipeline degrades
+# gracefully without it, just skips the conformer stage)
+rdkit
+
+# GFN2-xTB conformer refinement (optional — pipeline falls back to MMFF94
+# only if this isn't installed or isn't available on the deployment platform)
+tblite

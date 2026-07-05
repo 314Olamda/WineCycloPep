@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+cyclopep_core.py — instrument-agnostic analysis engine for Wine CycloPep
+══════════════════════════════════════════════════════════════════════════════
+This module contains the part of the original wine_cyclopep.py pipeline that
+does NOT depend on Bruker/alphatims: candidate search, target-decoy FDR
+statistics, metal chelation prediction, 3D conformer generation, and output
+file writing.
+
+It is imported by:
+  - wine_cyclopep.py         (Bruker .d, via alphatims)   [unchanged, original]
+  - wine_cyclopep_mzml.py    (mzML — Thermo .raw / any vendor, after conversion)
+  - streamlit_app.py         (web UI, either input type)
+
+Contract for the spectrum iterator consumed by `find_cyclic_candidates`:
+Each item must be a dict with keys:
+    idx           int    — 1-based spectrum index (unique per spectrum)
+    rt_s          float  — retention time, seconds
+    precursor_mz  float  — precursor m/z (monoisotopic if available)
+    charge        int    — precursor charge state (use 1 if unknown)
+    mobility      float  — ion mobility (1/K0) if available, else 0.0
+    mz_array      np.ndarray  — MS2 fragment m/z values
+    int_array     np.ndarray  — MS2 fragment intensities (same length)
+
+Nothing in this module imports alphatims or pyteomics — it only needs numpy,
+and RDKit/tblite optionally for the 3D conformer stage.
+
+Author : Pol Giménez-Gil — ISVV, Université de Bordeaux
+"""
+
+from __future__ import annotations
+
+import csv
+import logging
+import time
+from pathlib import Path
+from collections import defaultdict
+from typing import Iterable, Iterator
+
+import numpy as np
+
+# ── Pure functions reused from the original Bruker pipeline ──────────────────
+# wine_cyclopep.py only executes side effects under `if __name__ == "__main__"`,
+# so importing it here is safe and does not require alphatims to be installed
+# (HAS_ALPHATIMS / HAS_RDKIT are just booleans that degrade gracefully).
+from wine_cyclopep import (
+    PROTON,
+    RESIDUE_MASS,
+    HAS_RDKIT,
+    HAS_XTB,
+    precursor_neutral,
+    compositions_for_mass,
+    all_permutations,
+    score_spectrum_vs_cyclic,
+    confidence_tier,
+    canonical_cyclic,
+    cyclic_neutral_mass,
+    bn_ions_all_rotations,
+    residue_loss_ions,
+    run_statistics,
+    predict_chelation,
+    generate_conformers,
+)
+
+log = logging.getLogger("cyclopep_core")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  CANDIDATE SEARCH  (format-agnostic — works on any spectrum iterator)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def find_cyclic_candidates(
+    spectra: Iterable[dict],
+    *,
+    min_aa: int = 2,
+    max_aa: int = 9,
+    mass_max: float = 1300.0,
+    tol: float = 0.02,
+    min_score: float = 0.10,
+    max_perms: int = 200,
+    allowed_aa: str | None = None,
+    hint_sequences: list[str] | None = None,
+    max_spectra: int | None = None,
+    progress_cb=None,
+) -> tuple[list[dict], dict[str, list], int, int]:
+    """
+    Runs the cyclic-peptide MS1/MS2 scoring search over a generic spectrum
+    iterator. Identical scoring logic to wine_cyclopep.py's inner loop.
+
+    progress_cb, if given, is called as progress_cb(n_done, n_total_est) —
+    useful for a Streamlit progress bar. n_total_est may be None if unknown
+    (e.g. streaming mzML) so callers should handle that.
+
+    Returns: (all_candidates, seen_canonical, n_spectra_seen, n_searched)
+    """
+    hint_sequences = hint_sequences or []
+    all_candidates: list[dict] = []
+    seen_canonical: dict[str, list] = defaultdict(list)
+    n_searched = 0
+    n_spectra_seen = 0
+
+    mass_min = RESIDUE_MASS["G"] * min_aa
+    mass_ceiling = min(mass_max, RESIDUE_MASS["W"] * max_aa)
+
+    for spec in spectra:
+        n_spectra_seen += 1
+        if max_spectra and n_spectra_seen > max_spectra:
+            break
+        if progress_cb:
+            progress_cb(n_spectra_seen, max_spectra)
+
+        mz_slice = np.asarray(spec["mz_array"], dtype=float)
+        int_slice = np.asarray(spec["int_array"], dtype=float)
+        if len(mz_slice) < 3:
+            continue
+
+        mono_mz = float(spec["precursor_mz"])
+        charge = int(spec.get("charge") or 1)
+        rt_s = float(spec.get("rt_s", 0.0))
+        mob_val = float(spec.get("mobility", 0.0))
+        idx = spec.get("idx", n_spectra_seen)
+
+        neutral = precursor_neutral(mono_mz, charge)
+        if not (mass_min <= neutral <= mass_ceiling):
+            continue
+        n_searched += 1
+
+        compositions = compositions_for_mass(
+            target_mass=neutral, n_min=min_aa, n_max=max_aa,
+            tol=tol, allowed_aa=allowed_aa,
+        )
+        if not compositions:
+            continue
+
+        best_score = 0.0
+        best_hit = None
+        for comp in compositions:
+            seqs = all_permutations(comp)
+            priority = [s for s in seqs if s in hint_sequences]
+            rest = [s for s in seqs if s not in hint_sequences]
+            ordered = (priority + rest)[:max_perms]
+
+            for seq in ordered:
+                sc = score_spectrum_vs_cyclic(mz_slice, int_slice, seq, tol=tol)
+                if sc["composite"] > best_score:
+                    best_score = sc["composite"]
+                    best_hit = {
+                        "spectrum_idx": idx,
+                        "rt_s": round(rt_s, 2),
+                        "rt_min": round(rt_s / 60, 3),
+                        "precursor_mz": round(mono_mz, 5),
+                        "charge": charge,
+                        "neutral_mass": round(neutral, 5),
+                        "ion_mobility": round(mob_val, 4),
+                        "sequence": seq,
+                        "composition": "".join(sorted(seq)),
+                        "n_residues": len(seq),
+                        "theo_cyclic_mass": round(cyclic_neutral_mass(seq), 5),
+                        "mass_error_da": round(neutral - cyclic_neutral_mass(seq), 5),
+                        "mass_error_ppm": round(
+                            (neutral - cyclic_neutral_mass(seq)) / cyclic_neutral_mass(seq) * 1e6, 2
+                        ),
+                        **sc,
+                        "confidence": confidence_tier(sc["composite"]),
+                        "n_fragments": len(mz_slice),
+                    }
+
+        if best_hit and best_score >= min_score:
+            can_key = canonical_cyclic(best_hit["sequence"])
+            best_hit["canonical_key"] = can_key
+            best_hit["_mz"] = mz_slice.copy()
+            best_hit["_int"] = int_slice.copy()
+            all_candidates.append(best_hit)
+            seen_canonical[can_key].append(idx)
+
+    return all_candidates, seen_canonical, n_spectra_seen, n_searched
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  OUTPUT WRITING  (unified for all loaders)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def write_all_outputs(
+    all_candidates: list[dict],
+    seen_canonical: dict[str, list],
+    out_dir: Path,
+    *,
+    sample_name: str = "sample",
+    n_spectra: int = 0,
+    n_searched: int = 0,
+    n_decoys: int = 100,
+    fdr_alpha: float = 0.05,
+    metals: str = "Fe,Cu,Zn",
+    do_conformers: bool = True,
+    n_embed: int = 200,
+    kt_window: float = 2.0,
+    rmsd_thresh: float = 0.5,
+    no_xtb: bool = False,
+    tol: float = 0.02,
+    t0: float | None = None,
+) -> dict:
+    """
+    Writes the same TSV/FASTA/PDB/summary outputs as the original CLI, but
+    works from an already-computed candidate list (any instrument source).
+    Returns a dict of {name: Path} for every file written, plus in-memory
+    tables — handy for a Streamlit UI that wants to render results without
+    re-reading from disk.
+    """
+    t0 = t0 if t0 is not None else time.time()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pdb_dir = out_dir / "pdb_structures"
+    pdb_dir.mkdir(exist_ok=True)
+
+    written: dict[str, Path] = {}
+    tables: dict[str, list[dict]] = {}
+
+    if not all_candidates:
+        log.warning("No cyclic peptide candidates found — nothing to write.")
+        return {"written": written, "tables": tables, "summary": "No candidates found."}
+
+    all_candidates.sort(key=lambda x: x["composite"], reverse=True)
+
+    # run_statistics() pops '_mz'/'_int' off each candidate (consumed for
+    # decoy rescoring), so snapshot them first — needed later for bn ion detail.
+    spectrum_arrays: dict[int, tuple[np.ndarray, np.ndarray]] = {
+        id(c): (c["_mz"].copy(), c["_int"].copy()) for c in all_candidates
+    }
+
+    # ── FDR statistics ────────────────────────────────────────────────────
+    all_candidates, global_stats = run_statistics(
+        all_candidates, n_decoys_per=n_decoys, fdr_alpha=fdr_alpha,
+    )
+
+    tsv_path = out_dir / "cyclic_candidates.tsv"
+    fields = [k for k in all_candidates[0].keys() if not k.startswith("_")]
+    with open(tsv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
+        w.writeheader()
+        w.writerows(all_candidates)
+    written["cyclic_candidates"] = tsv_path
+    tables["cyclic_candidates"] = [{k: c[k] for k in fields} for c in all_candidates]
+
+    stat_path = out_dir / "statistical_report.tsv"
+    with open(stat_path, "w", newline="", encoding="utf-8") as f:
+        w2 = csv.writer(f, delimiter="\t")
+        w2.writerow(["metric", "value"])
+        for k, v in global_stats.items():
+            w2.writerow([k, v])
+    written["statistical_report"] = stat_path
+    tables["statistical_report"] = [{"metric": k, "value": v} for k, v in global_stats.items()]
+
+    # ── Unique sequences ──────────────────────────────────────────────────
+    best_per_seq: dict[str, dict] = {}
+    for c in all_candidates:
+        k = c["canonical_key"]
+        if k not in best_per_seq or c["composite"] > best_per_seq[k]["composite"]:
+            best_per_seq[k] = c
+
+    uniq_rows = []
+    for k, c in sorted(best_per_seq.items(), key=lambda x: x[1]["composite"], reverse=True):
+        uniq_rows.append({
+            "canonical_key": k, "best_sequence": c["sequence"],
+            "n_residues": c["n_residues"], "neutral_mass": c["neutral_mass"],
+            "best_score": c["composite"], "confidence": c["confidence"],
+            "p_value_empirical": c.get("p_value_empirical", ""),
+            "p_adj_BH": c.get("p_adj_BH", ""), "q_storey": c.get("q_storey", ""),
+            "rejected_BH": c.get("rejected_BH", ""), "stat_note": c.get("stat_note", ""),
+            "n_spectra": len(seen_canonical[k]), "mass_error_ppm": c["mass_error_ppm"],
+            "bn_coverage": c["bn_coverage"], "loss_coverage": c["loss_coverage"],
+        })
+
+    uniq_path = out_dir / "unique_cyclic_sequences.tsv"
+    with open(uniq_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(uniq_rows[0].keys()), delimiter="\t")
+        w.writeheader()
+        w.writerows(uniq_rows)
+    written["unique_cyclic_sequences"] = uniq_path
+    tables["unique_cyclic_sequences"] = uniq_rows
+
+    # ── Chelation ─────────────────────────────────────────────────────────
+    metals_list = [m.strip() for m in metals.split(",")] if metals else ["Fe", "Cu", "Zn"]
+    chelation_rows = [predict_chelation(row["best_sequence"], metals=metals_list) for row in uniq_rows]
+    chel_path = out_dir / "chelation_report.tsv"
+    if chelation_rows:
+        with open(chel_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(chelation_rows[0].keys()), delimiter="\t")
+            w.writeheader()
+            w.writerows(chelation_rows)
+        written["chelation_report"] = chel_path
+        tables["chelation_report"] = chelation_rows
+
+    # ── bn ion detail (top 50), reusing stored _mz/_int — no re-read needed ─
+    ion_rows = []
+    for c in all_candidates[:50]:
+        seq = c["sequence"]
+        mz_slice, int_slice = spectrum_arrays.get(id(c), (np.array([]), np.array([])))
+        for bn_mz in bn_ions_all_rotations(seq, charge=1):
+            hits = np.where(np.abs(mz_slice - bn_mz) <= tol)[0]
+            matched = len(hits) > 0
+            obs_mz = float(mz_slice[hits[0]]) if matched else None
+            ion_rows.append({
+                "spectrum_idx": c["spectrum_idx"], "sequence": seq, "ion_type": "bn_cyclic",
+                "theo_mz": bn_mz, "obs_mz": round(obs_mz, 5) if obs_mz else "",
+                "matched": matched, "delta_da": round(obs_mz - bn_mz, 4) if obs_mz else "",
+            })
+        for label, loss_mz in residue_loss_ions(seq, cyclic_neutral_mass(seq) + PROTON).items():
+            hits = np.where(np.abs(mz_slice - loss_mz) <= tol)[0]
+            matched = len(hits) > 0
+            obs_mz = float(mz_slice[hits[0]]) if matched else None
+            ion_rows.append({
+                "spectrum_idx": c["spectrum_idx"], "sequence": seq, "ion_type": label,
+                "theo_mz": loss_mz, "obs_mz": round(obs_mz, 5) if obs_mz else "",
+                "matched": matched, "delta_da": round(obs_mz - loss_mz, 4) if obs_mz else "",
+            })
+    if ion_rows:
+        ion_path = out_dir / "bn_ions_detail.tsv"
+        with open(ion_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(ion_rows[0].keys()), delimiter="\t")
+            w.writeheader()
+            w.writerows(ion_rows)
+        written["bn_ions_detail"] = ion_path
+        tables["bn_ions_detail"] = ion_rows
+
+    # ── FASTA ─────────────────────────────────────────────────────────────
+    fasta_path = out_dir / "cyclic_candidates.fasta"
+    with open(fasta_path, "w", encoding="utf-8") as f:
+        for row in uniq_rows:
+            f.write(f">cyclo_{row['best_sequence']} score={row['best_score']} "
+                     f"mass={row['neutral_mass']} n_spectra={row['n_spectra']} "
+                     f"confidence={row['confidence']}\n{row['best_sequence']}\n")
+    written["cyclic_candidates_fasta"] = fasta_path
+
+    # ── 3D conformers (optional — slow, skip by default in a web context) ──
+    conformer_log, conformer_rows = [], []
+    if do_conformers and HAS_RDKIT:
+        do_xtb = HAS_XTB and not no_xtb
+        for row in uniq_rows:
+            seq = row["best_sequence"]
+            conf_subdir = pdb_dir / f"cyclo_{seq}"
+            conf_subdir.mkdir(exist_ok=True)
+            result = generate_conformers(
+                seq, n_embed=n_embed, kt_window=kt_window,
+                rmsd_thresh=rmsd_thresh, use_xtb=do_xtb, random_seed=42,
+            )
+            entry = {
+                "sequence": seq, "n_residues": row["n_residues"], "neutral_mass": row["neutral_mass"],
+                "smiles": result["smiles"] or "N/A", "status": result["status"],
+                "n_embedded": result["n_embedded"], "n_selected": result["n_selected"],
+                "global_min_mmff": result["global_min_kcal"] or "",
+                "xtb_used": do_xtb and result["status"] == "ok",
+            }
+            if result["status"] == "ok" and result["conformers"]:
+                for ce in result["conformers"]:
+                    pdb_out = conf_subdir / f"cyclo_{seq}_conf{ce['rank']:02d}.pdb"
+                    pdb_out.write_text(ce["pdb_block"])
+                    method_tag = "xTB" if ce["xtb_energy"] is not None else "MMFF"
+                    conformer_rows.append({
+                        "sequence": seq, "rank": ce["rank"], "pdb_file": str(pdb_out.relative_to(out_dir)),
+                        "method": method_tag, "energy_kcal": ce["xtb_energy"] or ce["mmff_energy"],
+                        "delta_e_kcal": ce["xtb_delta_e"] if ce["xtb_energy"] else ce["delta_e_mmff"],
+                        "boltzmann_w": ce["boltzmann_w"], "xtb_converged": ce["xtb_converged"],
+                        "mmff_energy": ce["mmff_energy"],
+                    })
+                entry["n_pdb_written"] = len(result["conformers"])
+            else:
+                entry["n_pdb_written"] = 0
+            conformer_log.append(entry)
+
+        if conformer_log:
+            p = out_dir / "conformer_log.tsv"
+            with open(p, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=list(conformer_log[0].keys()), delimiter="\t")
+                w.writeheader(); w.writerows(conformer_log)
+            written["conformer_log"] = p
+            tables["conformer_log"] = conformer_log
+        if conformer_rows:
+            p = out_dir / "conformer_detail.tsv"
+            with open(p, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=list(conformer_rows[0].keys()), delimiter="\t")
+                w.writeheader(); w.writerows(conformer_rows)
+            written["conformer_detail"] = p
+
+    # ── Summary ───────────────────────────────────────────────────────────
+    summary_lines = [
+        "Wine CycloPep — Pipeline Summary", "=" * 55, "",
+        f"Sample                 : {sample_name}",
+        f"Spectra seen           : {n_spectra}",
+        f"Spectra in mass range  : {n_searched}",
+        f"Total candidates       : {len(all_candidates)}",
+        f"Unique cyclic sequences: {len(uniq_rows)}", "",
+        "Confidence distribution:",
+    ]
+    for tier in ["HIGH", "MEDIUM", "LOW", "VERY_LOW"]:
+        n = sum(1 for r in uniq_rows if r["confidence"] == tier)
+        summary_lines.append(f"  {tier:<10}: {n}")
+    summary_lines.append("\nTop 10 candidates:")
+    for row in uniq_rows[:10]:
+        summary_lines.append(
+            f"  {row['best_sequence']:<15} {row['best_score']:>7.4f} "
+            f"{row['neutral_mass']:>10.4f} {row['n_spectra']:>5} {row['confidence']}"
+        )
+    summary_lines.append(f"\nElapsed: {time.time()-t0:.1f}s")
+    summary_text = "\n".join(summary_lines)
+    summary_path = out_dir / "pipeline_summary.txt"
+    summary_path.write_text(summary_text, encoding="utf-8")
+    written["pipeline_summary"] = summary_path
+
+    return {"written": written, "tables": tables, "summary": summary_text,
+            "n_candidates": len(all_candidates), "n_unique": len(uniq_rows)}
