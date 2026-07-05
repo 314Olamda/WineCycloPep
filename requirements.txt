@@ -1,0 +1,9 @@
+streamlit>=1.30
+numpy
+scipy
+pandas
+alphatims
+pyteomics
+psims
+lxml
+rdkit==2024.3.5
