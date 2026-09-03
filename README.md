@@ -1,6 +1,6 @@
 # 🔄 Wine CycloPep — De novo Cyclic Peptide Discovery from Bruker timsTOF PASEF
 
-> *Step 3 of the Wine Peptidome series — de novo detection of cyclic peptides (≤ 1300 Da) directly from `.d` folders, statistical FDR validation (empirical p-values, BH correction, Storey q-value, Hotelling T²/F), publication-quality 3D conformer generation (ETKDGv3 → MMFF94 → GFN2-xTB), and rule-based metal chelation prediction for wine lees bioactive compounds.*
+> *Step 3 of the Wine Peptidome series — de novo detection of cyclic peptides (≤ 1300 Da) directly from `.d` folders, covering both **homodetic** (head-to-tail backbone) and **heterodetic** (disulfide-bridged, plus mass-degenerate side-chain lactam / thioether / depsipeptide classification) cyclization, statistical FDR validation (empirical p-values, BH correction, Storey q-value, Hotelling T²/F), publication-quality 3D conformer generation (ETKDGv3 → MMFF94 → GFN2-xTB), and rule-based metal chelation prediction for wine lees bioactive compounds.*
 
 [![Python](https://img.shields.io/badge/Python-3.8%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -33,7 +33,12 @@ sample.d  (Bruker timsTOF PASEF)      ─┘
 
 ## 🔬 Why cyclic peptides matter in wine lees
 
-Wine lees — the yeast-rich sediment produced during and after fermentation — release a diverse array of low-molecular-weight peptides through autolysis during *sur lies* aging. Among these, **cyclic peptides** (head-to-tail amide bond, no free N/C terminus) are of particular biotechnological interest because:
+Wine lees — the yeast-rich sediment produced during and after fermentation — release a diverse array of low-molecular-weight peptides through autolysis during *sur lies* aging. Among these, **cyclic peptides** are of particular biotechnological interest. This includes both:
+
+- **Homodetic** cyclic peptides — ring closed exclusively by backbone α-amide (head-to-tail) bonds
+- **Heterodetic** cyclic peptides — ring contains at least one non-backbone-amide linkage: a disulfide bridge (Cys–S–S–Cys, actively searched by this pipeline), a side-chain lactam, a thioether/lanthionine bridge, or an ester (depsipeptide) bond (the latter three are mass-degenerate with the homodetic signature and are surfaced as classification hypotheses rather than independently searched — see [Homodetic vs. heterodetic classification](#-homodetic-vs-heterodetic-classification) below)
+
+They matter because:
 
 - **Enhanced stability** — resistant to exopeptidases; survive enological processing and acidic wine pH
 - **Metal chelation** — donor atoms in cyclic scaffolds (His, Cys, Asp, Glu, Tyr) can coordinate Fe²⁺/Cu²⁺/Zn²⁺, relevant to the antioxidant and Fenton-inhibitory activity of wine lees fractions
@@ -65,9 +70,17 @@ graph TD
 
     G1 & G2 & G3 & G4 & G5 --> H[composite score\nconfidence tier]
 
-    H --> I{score ≥ threshold?}
+    H --> HT[classify_topology\nhomodetic vs. mass-degenerate\nheterodetic hypotheses]
+
+    C --> D2[MS1 mass filter\n-2H disulfide rule\n≥2 Cys required]
+    D2 --> E2[compositions_for_mass\ntarget = neutral -H2O+2H]
+    E2 --> F2[linear permutations\nnot rotation-deduped]
+    F2 --> G6[score_spectrum_vs_disulfide_cyclic\nb/y ions + intensity + immonium]
+
+    HT --> I{score ≥ threshold?}
+    G6 --> I
     I -->|No| J[discard]
-    I -->|Yes| K[candidate retained]
+    I -->|Yes| K[candidate retained\nhomodetic or heterodetic]
 
     K --> S1[generate_decoys\nsame-composition shuffles\ntarget-decoy competition]
     S1 --> S2[global decoy pool\nempirical p-value]
@@ -161,6 +174,8 @@ python wine_cyclopep.py \
     --fdr_alpha   0.05              # FDR significance threshold
 ```
 
+> **Heterodetic (disulfide) search:** the mzML entry point (`wine_cyclopep_mzml.py`) and the Streamlit app also run a second search branch for disulfide-bridged cyclic peptides by default — pass `--no_disulfide` (CLI) or untick the sidebar checkbox (app) to search homodetic only, roughly halving runtime. See [Homodetic vs. heterodetic classification](#-homodetic-vs-heterodetic-classification).
+
 ---
 
 ## 🔍 Cyclic peptide detection — the MS signature
@@ -221,6 +236,45 @@ composite = 0.35 × bn_coverage + 0.25 × loss_coverage +
 | 0.35–0.59 | **MEDIUM** | Probable cyclic; validate with CycloBranch or authentic standard |
 | 0.15–0.34 | **LOW** | Possible; may be linear isomer or chimeric spectrum |
 | < 0.15 | VERY_LOW | Discard or review manually |
+
+---
+
+## 🔗 Homodetic vs. heterodetic classification
+
+The −H₂O MS1 rule above is shared by **more than one bond chemistry** — the pipeline now makes that explicit instead of silently reporting every hit as "head-to-tail cyclic" (`cyclic_topology.py`, imported by `cyclopep_core.py`).
+
+### Two families, by ring-closure mass
+
+| Family | Bond chemistry | Mass rule | Search behaviour |
+|--------|----------------|-----------|-------------------|
+| **Homodetic** | Backbone α-amide only, head-to-tail | `Σ residues` (−H₂O) | Existing search (unchanged) |
+| **Heterodetic — mass-degenerate** | Side-chain lactam (Lys↔Asp/Glu), thioether/lanthionine (Ser/Thr + Cys), depsipeptide/ester (Ser/Thr-OH esterified) | `Σ residues` (−H₂O, **identical** to homodetic) | Not separately searched — flagged as *plausible alternative hypotheses* on every homodetic-mass hit whose composition supports the required residues |
+| **Heterodetic — mass-distinct** | Disulfide bridge (Cys–S–S–Cys) | `Σ residues + H₂O − 2H` | **New, independent search branch** at a different MS1 target — invisible to the homodetic search entirely |
+| **Heterodetic — bicyclic** | Backbone head-to-tail **+** disulfide simultaneously (malformin A-type) | `Σ residues − 2H` | Tested against the disulfide branch's observed mass |
+
+The mass-degenerate group is a genuine ambiguity, not a gap: a lactam bond and an ester bond both eliminate exactly one H₂O, so MS1 (and even the bn-ion/loss-ion fragmentation model, which only tests *where* the ring opens, not *what kind* of bond closed it) cannot distinguish them. Every candidate in `cyclic_candidates.tsv` / `unique_cyclic_sequences.tsv` therefore carries a **`topology`** column listing every structurally-plausible hypothesis for that composition, e.g.:
+
+```
+homodetic_head_to_tail; heterodetic_side_chain_lactam(*); heterodetic_depsipeptide_ester(*)
+```
+
+`(*)` marks a hypothesis with a caveat (see `bn_ions_detail.tsv`'s companion in-memory `_topology_hypotheses` list for the caveat text, or read `cyclic_topology.classify_topology()` directly). Structural feasibility, not just mass, gates which labels appear — e.g. `heterodetic_side_chain_lactam` only appears if the composition contains both a Lys and an Asp/Glu.
+
+### The new disulfide search branch
+
+Peptides cyclized **solely** by a Cys–Cys disulfide bridge (oxidative, `−2H`, not a condensation) sit at a mass the homodetic search never targets — before this feature, they would neither be found nor mislabeled; they simply fell outside the search space. `find_disulfide_cyclic_candidates()` runs a second, independent pass:
+
+1. Composition search at the shifted target mass (`neutral − (H₂O − 2H)`), restricted to compositions with ≥2 Cys
+2. Fragment scoring against a **linear b/y-ion ladder**, not the rotationally-symmetric bn-ion model — a disulfide-only-cyclized peptide has a fixed N-/C-terminus, unlike a true head-to-tail ring, so it fragments like an open-chain peptide
+3. Composite score = `0.45 × by_coverage + 0.35 × intensity_score + 0.20 × immonium_score` — deliberately 3 dimensions rather than 5: no diagnostic disulfide-specific loss ion is included, because its exact mass shift depends on which cleavage mechanism dominates and isn't confidently pinned down in this codebase yet (same "flag uncertainty rather than fabricate a weight" practice applied to the homodetic composite score's own design-decision weights)
+
+Results from both branches share the same FDR statistics, TSV writer, and FASTA export; `bn_ions_detail.tsv` reports `bn_cyclic`/`loss_*` rows for homodetic hits and `b1…bn`/`y1…yn` rows for disulfide hits, matching the fragmentation model each was actually scored against.
+
+### What this does *not* yet do
+
+- **Bridge-position localization** — for the mass-degenerate group, the pipeline confirms a lactam/thioether/ester bond is *composition-plausible*, not *which two residues* it connects. Localizing this is a combinatorial search over candidate residue pairs and is left as a documented follow-on.
+- **3D structures for heterodetic topologies** — `build_disulfide_smiles()` builds a real disulfide-bridged SMILES (2-Cys case only; wired into `write_all_outputs` but not yet through the ETKDGv3/MMFF/xTB embedding pipeline — `conformer_log.tsv` reports `status = skipped_3d_disulfide_not_yet_wired` for these rows). Side-chain lactam / thioether / ester structures have no SMILES builder yet at all.
+- **Depsipeptide is caveat-only** — always mass-identical to an amide bond; disambiguating it needs MS2 evidence (ester C–O bonds fragment more readily than amide C–N) that isn't scored here.
 
 ---
 
@@ -384,16 +438,16 @@ The pipeline applies a **rule-based donor atom score** that does not require doc
 
 | File | Content |
 |------|---------|
-| `cyclic_candidates.tsv` | All candidates per spectrum: RT, m/z, charge, neutral mass, 1/K₀, sequence, all score dimensions, confidence, p-value, BH p-adj, q-value |
-| `unique_cyclic_sequences.tsv` | Best hit per canonical cyclic sequence with full statistical annotation |
+| `cyclic_candidates.tsv` | All candidates per spectrum: RT, m/z, charge, neutral mass, 1/K₀, sequence, **topology** (homodetic/heterodetic hypotheses), all score dimensions, confidence, p-value, BH p-adj, q-value |
+| `unique_cyclic_sequences.tsv` | Best hit per canonical cyclic sequence with full statistical annotation, incl. `topology` |
 | `statistical_report.tsv` | Global statistics: T², F(df1,df2), p-value, π₀, n_rejected, decoy pool metrics, per-dimension Mann-Whitney U + BH |
 | `chelation_report.tsv` | Per-sequence chelation scores (Fe/Cu/Zn), donor atoms, chelate ring sizes, Fenton flag |
-| `bn_ions_detail.tsv` | Per-ion table for top 50 candidates: theoretical vs observed m/z, Δ Da, matched flag |
-| `pdb_structures/cyclo_<SEQ>/` | Subdirectory per sequence; one PDB per retained conformer (`conf01.pdb` = global minimum) |
-| `conformer_log.tsv` | Per-sequence summary: n_embedded, n_selected, global min energy, xTB status |
+| `bn_ions_detail.tsv` | Per-ion table for top 50 candidates of each branch: `bn_cyclic`/`loss_*` rows (homodetic fragmentation model) or `b1…bn`/`y1…yn` rows (disulfide branch's linear b/y model) — theoretical vs observed m/z, Δ Da, matched flag |
+| `pdb_structures/cyclo_<SEQ>/` | Subdirectory per sequence; one PDB per retained conformer (`conf01.pdb` = global minimum). Not yet populated for disulfide-topology hits — see `conformer_log.tsv`'s `status` column |
+| `conformer_log.tsv` | Per-sequence summary: n_embedded, n_selected, global min energy, xTB status; `status = skipped_3d_disulfide_not_yet_wired` for disulfide-topology candidates |
 | `conformer_detail.tsv` | Per-conformer: MMFF energy, xTB energy, ΔE, Boltzmann weight, convergence |
 | `cyclic_candidates.fasta` | FASTA of unique sequences → feed into ColabFold / ESMFold |
-| `pipeline_summary.txt` | Run statistics, confidence and FDR distribution, top 10 table |
+| `pipeline_summary.txt` | Run statistics, confidence and FDR distribution, **topology breakdown**, top 10 table |
 
 ---
 
