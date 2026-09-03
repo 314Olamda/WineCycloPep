@@ -61,6 +61,7 @@ from wine_cyclopep import (
     run_statistics,
     predict_chelation,
     generate_conformers,
+    MODELED_METALS,
 )
 from cyclic_topology import (
     classify_topology,
@@ -380,7 +381,24 @@ def write_all_outputs(
 
     # ── Chelation ─────────────────────────────────────────────────────────
     metals_list = [m.strip() for m in metals.split(",")] if metals else ["Fe", "Cu", "Zn"]
-    chelation_rows = [predict_chelation(row["best_sequence"], metals=metals_list) for row in uniq_rows]
+    unmodeled_requested = [m for m in metals_list if m not in MODELED_METALS]
+    if unmodeled_requested:
+        log.warning(
+            "Requested metal(s) %s have no donor-strength entries in "
+            "CHELATION_WEIGHTS -- every candidate's chelation_report row "
+            "will show these as unmodeled (chelation_score = None), not as "
+            "a real computed score of 0. Extend CHELATION_WEIGHTS in "
+            "wine_cyclopep.py to add support for them.",
+            ", ".join(unmodeled_requested),
+        )
+    # topology is passed through so the ring-vs-linear donor distance model
+    # matches this candidate's actual backbone connectivity -- see
+    # predict_chelation's docstring for why this only changes behaviour for
+    # "heterodetic_disulfide_bridge" candidates.
+    chelation_rows = [
+        predict_chelation(row["best_sequence"], metals=metals_list, topology=row.get("topology"))
+        for row in uniq_rows
+    ]
     chel_path = out_dir / "chelation_report.tsv"
     if chelation_rows:
         with open(chel_path, "w", newline="", encoding="utf-8") as f:

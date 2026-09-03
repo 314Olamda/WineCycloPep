@@ -11,6 +11,18 @@
 
 ---
 
+## 🩹 Changelog
+
+**[Unreleased] — topology-aware chelation distances + unmodeled-metal flagging**
+
+`predict_chelation()` (in `wine_cyclopep.py`, shared via `cyclopep_core.py`) previously used a ring-wraparound distance model for donor-atom proximity regardless of a candidate's actual topology — reasonable for homodetic head-to-tail candidates, but structurally wrong for `heterodetic_disulfide_bridge` candidates, which have a linear backbone (free N-/C-termini) cyclized only by a side S-S bridge. `topology` was already available on every `uniq_rows` entry at the call site in `cyclopep_core.py` but was never passed through.
+
+- `predict_chelation()` now accepts a `topology` argument; donor distance is linear (no wraparound) specifically for `heterodetic_disulfide_bridge`, unchanged (wraparound) for everything else.
+- Requesting a metal outside `MODELED_METALS` (Fe/Cu/Zn — anything `CHELATION_WEIGHTS` actually has entries for) no longer returns a real-looking `chelation_score = 0.0`. It's now `None`/blank, `chelation_tier` reads `NOT_MODELED` if every requested metal is unmodeled, and a single run-level warning names the unmodeled metal(s) rather than one per candidate.
+- `chelation_report.tsv` gains a `topology` and an `unmodeled_metals` column.
+
+---
+
 ## 🍷 Where this fits in the Wine Peptidome series
 
 This is **Step 3** of the Wine Peptidome programmatic pipeline:
@@ -426,9 +438,13 @@ The pipeline applies a **rule-based donor atom score** that does not require doc
 
 **Scoring:**
 - Each donor atom contributes a weighted score per metal following the Irving-Williams series
-- Geometric feasibility bonus: ≥ 2 donor atoms within ≤ 3 residues of each other in the cyclic ring → favourable chelate ring formation
+- Geometric feasibility bonus: ≥ 2 donor atoms within ≤ 3 residues of each other → favourable chelate ring formation
 - 5- and 6-membered chelate rings score higher than 4- or 7-membered
 - `fenton_risk_reduction = True` when both Fe²⁺ and Cu²⁺ scores ≥ 0.35
+
+**Topology-aware donor distance:** "≤ 3 residues of each other" is measured differently depending on the candidate's actual backbone connectivity, not assumed to always be a closed ring. For homodetic head-to-tail candidates (and the mass-degenerate side-chain lactam/thioether/depsipeptide hypotheses, which still close some ring around the full sequence), donor distance wraps around the ring as before. For `heterodetic_disulfide_bridge` candidates specifically — linear backbone, free N-/C-termini, cyclized only by a side S-S bridge — donor distance is measured linearly along the sequence instead, since positions 1 and *n* are not backbone-adjacent there. `chelation_report.tsv` carries a `topology` column so this is traceable per row.
+
+**Unmodeled metals are flagged, not silently scored zero:** `CHELATION_WEIGHTS` only has donor-strength entries for Fe²⁺/Cu²⁺/Zn²⁺. Requesting `--metals` outside that set (e.g. Mn, Ca) no longer produces a real-looking `chelation_score = 0.0` — those columns are `None`/blank, `chelation_tier` reads `NOT_MODELED` if every requested metal is unmodeled, and a run-level warning names the unmodeled metal(s) once rather than per candidate. Extend `CHELATION_WEIGHTS` in `wine_cyclopep.py` to add real support for another metal.
 
 **Important note:** these are *predicted* values based on residue composition and ring geometry. Experimental confirmation requires ITC, EPR, or UV-Vis metal titration assays.
 
@@ -441,7 +457,7 @@ The pipeline applies a **rule-based donor atom score** that does not require doc
 | `cyclic_candidates.tsv` | All candidates per spectrum: RT, m/z, charge, neutral mass, 1/K₀, sequence, **topology** (homodetic/heterodetic hypotheses), all score dimensions, confidence, p-value, BH p-adj, q-value |
 | `unique_cyclic_sequences.tsv` | Best hit per canonical cyclic sequence with full statistical annotation, incl. `topology` |
 | `statistical_report.tsv` | Global statistics: T², F(df1,df2), p-value, π₀, n_rejected, decoy pool metrics, per-dimension Mann-Whitney U + BH |
-| `chelation_report.tsv` | Per-sequence chelation scores (Fe/Cu/Zn), donor atoms, chelate ring sizes, Fenton flag |
+| `chelation_report.tsv` | Per-sequence chelation scores (Fe/Cu/Zn), donor atoms, chelate ring sizes, Fenton flag, **topology** (drives the donor-distance model used), **unmodeled_metals** (any requested metal not in `MODELED_METALS`) |
 | `bn_ions_detail.tsv` | Per-ion table for top 50 candidates of each branch: `bn_cyclic`/`loss_*` rows (homodetic fragmentation model) or `b1…bn`/`y1…yn` rows (disulfide branch's linear b/y model) — theoretical vs observed m/z, Δ Da, matched flag |
 | `pdb_structures/cyclo_<SEQ>/` | Subdirectory per sequence; one PDB per retained conformer (`conf01.pdb` = global minimum). Not yet populated for disulfide-topology hits — see `conformer_log.tsv`'s `status` column |
 | `conformer_log.tsv` | Per-sequence summary: n_embedded, n_selected, global min energy, xTB status; `status = skipped_3d_disulfide_not_yet_wired` for disulfide-topology candidates |

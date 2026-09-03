@@ -720,6 +720,12 @@ DONOR_LABEL: dict[str, str] = {
     "S": "Ser-OH",  "T": "Thr-OH",
 }
 
+# The only metals CHELATION_WEIGHTS actually has donor-strength entries for.
+# Derived from the weight table itself (not hand-maintained separately) so
+# it can never silently drift out of sync if the table above is edited.
+MODELED_METALS: set[str] = set(CHELATION_WEIGHTS["_backbone"].keys())
+
+
 def chelation_tier(score: float) -> str:
     if score >= 0.60:
         return "HIGH"
@@ -730,9 +736,31 @@ def chelation_tier(score: float) -> str:
     return "NONE"
 
 
+def _donor_seq_distance(i_pos: int, j_pos: int, n: int, linear_backbone: bool) -> int:
+    """
+    Sequence-position distance between two donor residues, used as the proxy
+    for how many bonds apart they sit around the eventual chelate ring.
+
+    linear_backbone=False (default): wraparound (ring) distance, correct for
+    a genuine head-to-tail macrocycle -- positions 0 and n-1 are adjacent.
+
+    linear_backbone=True: plain linear distance, no wraparound. This matters
+    for topology == "heterodetic_disulfide_bridge" candidates specifically:
+    those have a free N-/C-terminus and an intact linear backbone, cyclized
+    only by a side S-S bridge -- residues 0 and n-1 are NOT backbone-adjacent
+    there, so treating them as such (the old unconditional behaviour) could
+    call a false 5-/6-membered chelate ring bonus for donors that are
+    actually far apart on the real structure.
+    """
+    if linear_backbone:
+        return abs(i_pos - j_pos)
+    return min(abs(i_pos - j_pos), n - abs(i_pos - j_pos))
+
+
 def predict_chelation(
     sequence: str,
     metals: list[str] | None = None,
+    topology: str | None = None,
 ) -> dict:
     """
     Rule-based metal chelation predictor for cyclic peptides.
@@ -741,21 +769,41 @@ def predict_chelation(
     ─────────────
     1. Sum donor atom weights for each metal across all residues.
     2. Apply a geometric bonus when ≥ 2 donors are within 3 residues of
-       each other in the cyclic ring (favours 5-/6-membered chelate rings).
+       each other in the ring (favours 5-/6-membered chelate rings). The
+       distance model depends on `topology` -- see _donor_seq_distance.
     3. Normalise to [0, 1] using empirical maximum for a perfect chelator
        (e.g. cyclo-HCHC would score ~1.0 for Cu).
 
     Parameters
     ----------
     sequence : str  — one-letter AA sequence
-    metals   : list of metal symbols to predict for (default: Fe, Cu, Zn)
+    metals   : list of metal symbols to predict for (default: Fe, Cu, Zn).
+               Any symbol not in MODELED_METALS is still accepted (no
+               error) but is reported separately as unmodeled rather than
+               silently scored 0.0 -- see `unmodeled_metals` in the return
+               dict, so a caller/report can't mistake "not modeled" for
+               "modeled, and scored as a poor chelator."
+    topology : this candidate's topology label (e.g. from cyclic_topology's
+               classify_topology / the "heterodetic_disulfide_bridge" tag
+               set by the disulfide search branch). None (default) keeps
+               the original ring-wraparound behaviour, correct for
+               homodetic head-to-tail candidates and for the mass-degenerate
+               side-chain lactam/thioether/ester hypotheses, all of which
+               still close via some ring around the full sequence. Only
+               "heterodetic_disulfide_bridge" switches to the linear model.
 
     Returns
     -------
-    dict with per-metal scores, donor list, chelate ring sizes, tier, fenton flag.
+    dict with per-metal scores, donor list, chelate ring sizes, tier, fenton
+    flag, and any unmodeled metals that were requested.
     """
     if metals is None:
         metals = ["Fe", "Cu", "Zn"]
+
+    unmodeled = [m for m in metals if m not in MODELED_METALS]
+    modeled_metals = [m for m in metals if m in MODELED_METALS]
+
+    linear_backbone = topology == "heterodetic_disulfide_bridge"
 
     n = len(sequence)
     donors = []
@@ -766,7 +814,7 @@ def predict_chelation(
     backbone_w = CHELATION_WEIGHTS["_backbone"]
 
     scores: dict[str, float] = {}
-    for metal in metals:
+    for metal in modeled_metals:
         raw = 0.0
         # Sidechain donors
         for _, aa, w in donors:
@@ -775,14 +823,13 @@ def predict_chelation(
         raw += backbone_w.get(metal, 0.0) * n
 
         # Geometric bonus: pairs of strong donors close in sequence
-        # In a cyclic ring, residues i and j are "close" if min(|i-j|, n-|i-j|) ≤ 3
         bonus = 0.0
         strong_donors = [(i, aa) for i, aa, w in donors if w.get(metal, 0.0) >= 1.5]
         for a_idx in range(len(strong_donors)):
             for b_idx in range(a_idx + 1, len(strong_donors)):
                 i_pos, _ = strong_donors[a_idx]
                 j_pos, _ = strong_donors[b_idx]
-                ring_dist = min(abs(i_pos - j_pos), n - abs(i_pos - j_pos))
+                ring_dist = _donor_seq_distance(i_pos, j_pos, n, linear_backbone)
                 if ring_dist <= 3:
                     # 5-membered chelate (dist=2) > 6-membered (dist=3)
                     if ring_dist == 2:
@@ -798,39 +845,52 @@ def predict_chelation(
         MAX_SCORE = 8.0
         scores[metal] = round(min(raw / MAX_SCORE, 1.0), 4)
 
+    # Unmodeled metals get an explicit None rather than a fabricated 0.0, so
+    # they're visibly distinct from "modeled, weak chelator" downstream.
+    for metal in unmodeled:
+        scores[metal] = None
+
     # Donor atom labels for report
     donor_labels = [DONOR_LABEL.get(aa, aa) for _, aa, _ in donors]
 
     # Chelate ring sizes (distances between strong donor pairs in ring)
     chelate_rings: list[int] = []
-    strong_all = [(i, aa) for i, aa, w in donors if any(w.get(m, 0) >= 1.5 for m in metals)]
+    strong_all = [(i, aa) for i, aa, w in donors if any(w.get(m, 0) >= 1.5 for m in modeled_metals)]
     for a_idx in range(len(strong_all)):
         for b_idx in range(a_idx + 1, len(strong_all)):
             i_pos, _ = strong_all[a_idx]
             j_pos, _ = strong_all[b_idx]
-            rd = min(abs(i_pos - j_pos), n - abs(i_pos - j_pos))
-            # chelate ring size = ring_dist + 2 (the metal closes the ring)
+            rd = _donor_seq_distance(i_pos, j_pos, n, linear_backbone)
+            # chelate ring size = distance + 2 (the metal closes the ring)
             chelate_rings.append(rd + 2)
 
     chelate_rings = sorted(set(chelate_rings))
 
-    # Best overall score
-    best_score = max(scores.values()) if scores else 0.0
+    # Best overall score (ignores unmodeled/None entries)
+    numeric_scores = [v for v in scores.values() if v is not None]
+    best_score = max(numeric_scores) if numeric_scores else 0.0
 
-    # Fenton risk reduction: needs both Fe AND Cu chelation
+    # Fenton risk reduction: needs both Fe AND Cu chelation (only meaningful
+    # if both were actually modeled -- treat an unmodeled one as "unknown",
+    # not "absent", by leaving fenton_reduction False rather than crashing
+    # on a None >= 0.35 comparison).
+    fe_score, cu_score = scores.get("Fe"), scores.get("Cu")
     fenton_reduction = (
-        scores.get("Fe", 0.0) >= 0.35 and scores.get("Cu", 0.0) >= 0.35
+        fe_score is not None and cu_score is not None
+        and fe_score >= 0.35 and cu_score >= 0.35
     )
 
     return {
         "sequence":            sequence,
+        "topology":            topology or "unspecified",
         "donor_residues":      ", ".join(donor_labels) if donor_labels else "backbone only",
         "n_donors":            len(donors),
-        **{f"chelation_score_{m}": scores.get(m, 0.0) for m in metals},
+        **{f"chelation_score_{m}": scores.get(m) for m in metals},
         "chelate_ring_sizes":  str(chelate_rings) if chelate_rings else "none",
         "best_chelation_score": round(best_score, 4),
-        "chelation_tier":      chelation_tier(best_score),
+        "chelation_tier":      chelation_tier(best_score) if numeric_scores else "NOT_MODELED",
         "fenton_risk_reduction": fenton_reduction,
+        "unmodeled_metals":    ", ".join(unmodeled) if unmodeled else "",
     }
 
 # ══════════════════════════════════════════════════════════════════════════════
