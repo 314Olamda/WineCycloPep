@@ -894,8 +894,303 @@ def predict_chelation(
     }
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  STATISTICAL VALIDATION: DECOY SCORING / FDR / F-STATISTIC
+#  Cu(II) DOCKING + BINDING ENERGY  (GFN2-xTB, opt-in — see README for cost/
+#  accuracy caveats before trusting these numbers for anything beyond ranking)
 # ══════════════════════════════════════════════════════════════════════════════
+#
+# Extends predict_chelation's donor-weight heuristic with an actual 3D
+# geometry and binding energy, for candidates worth the extra compute (see
+# dock_copper_binding's min_heuristic_score pre-filter).
+#
+# Method, plainly stated:
+#   1. Build the SAME cyclic peptide, but with an RDKit atom-map tag on each
+#      residue's donor atom (the specific coordinating atom, not just "this
+#      residue"), so its 3D position is recoverable after embedding without
+#      fragile PDB-based atom-index guessing.
+#   2. Embed + MMFF-minimize a small conformer set (independent of the main
+#      statistical ensemble in generate_conformers -- this only needs ONE
+#      reasonable starting geometry, not a full ensemble).
+#   3. Optimize the free peptide alone with GFN2-xTB (charge=0, uhf=0).
+#   4. Place Cu2+ near the centroid of "strong" Cu donors (same >=1.5
+#      threshold predict_chelation already uses), then optimize the WHOLE
+#      complex with GFN2-xTB at charge=+2, uhf=1 (d9, S=1/2 -- one unpaired
+#      electron). Unconstrained: Cu is free to move away from the initial
+#      guess if a different geometry is more favorable.
+#   5. Single-point energy for isolated Cu2+ (same charge/uhf).
+#   6. delta_e = E(complex) - E(peptide) - E(Cu2+)  [same subtractive form
+#      as Eq. 2 in Da-yang et al. 2023, for a directly comparable quantity —
+#      though NOT a directly comparable METHOD; see caveats below].
+#
+# LIMITATIONS — read before ranking on these numbers alone:
+#   - GFN2-xTB is semi-empirical tight-binding, not DFT. Its accuracy for
+#     open-shell 3d transition-metal coordination is genuinely rougher than
+#     the B3LYP/M06-2X calculations in Da-yang et al. 2023 / Garcia-Raso
+#     et al. 2001 (hours of DFT compute per structure vs. ~1-5 min here).
+#     Treat delta_e as a fast triage/ranking signal, not a publication-grade
+#     binding energy.
+#   - The free peptide is modeled at standard (non-deprotonated) protonation
+#     -- real Cu2+ coordination to a carboxylate or amide often involves
+#     deprotonation, which is NOT modeled here. This is a deliberate scope
+#     limit, not an oversight; modeling protonation-state competition would
+#     be a substantially larger addition.
+#   - Only ONE starting Cu placement is tried per candidate (near the
+#     strong-donor centroid). A genuinely different, non-obvious binding
+#     mode could be missed.
+#   - SCF convergence for open-shell Cu2+ systems can and does fail for some
+#     candidates (encountered directly during development) -- this is
+#     reported as a status, not silently retried or hidden.
+
+
+_DONOR_TAG_TEMPLATES: dict[str, str] = {
+    "H": "Cc1c[nH]c[n:{n}]1",   # imidazole Ne2 (aromatic, non-protonated N)
+    "C": "C[S:{n}]",            # thiol S
+    "D": "CC(=O)[O:{n}]",       # carboxylate hydroxyl O
+    "E": "CCC(=O)[O:{n}]",      # carboxylate hydroxyl O
+    "Y": "Cc1ccc([O:{n}])cc1",  # phenolic O
+    "N": "CC(=[O:{n}])N",       # amide carbonyl O
+    "Q": "CCC(=[O:{n}])N",      # amide carbonyl O
+    "S": "C[O:{n}]",            # hydroxyl O
+    "T": "C([O:{n}])C",         # hydroxyl O
+}
+
+
+def build_cyclic_smiles_donor_tagged(sequence: str) -> tuple[str | None, dict[int, int]]:
+    """
+    Same head-to-tail construction as build_cyclic_smiles, but every residue
+    with a known chelation donor atom (matching CHELATION_WEIGHTS/DONOR_LABEL)
+    gets that specific atom RDKit atom-map tagged.
+
+    Returns (smiles, donor_map) where donor_map is {residue_index: map_num}.
+    Atom map numbers survive SMILES parsing, AddHs, and 3D embedding
+    unchanged (verified empirically) -- retrieve the tagged atom's index
+    after parsing via atom.GetAtomMapNum(), not by counting through the
+    fragment construction by hand.
+    """
+    if "P" in sequence:
+        return None, {}
+
+    parts = []
+    donor_map: dict[int, int] = {}
+    for i, aa in enumerate(sequence):
+        map_num = i + 1  # 1-indexed, unique per residue position
+        template = _DONOR_TAG_TEMPLATES.get(aa)
+        if template is not None:
+            sc = template.format(n=map_num)
+            donor_map[i] = map_num
+        else:
+            sc = AA_SIDECHAIN.get(aa)
+            if sc is None:
+                return None, {}
+
+        if i == 0:
+            parts.append(f"[C@@H]({sc})" if sc else "C")
+        else:
+            parts.append(f"NC(=O)[C@@H]({sc})" if sc else "NC(=O)C")
+
+    return "O=C1" + "".join(parts) + "N1", donor_map
+
+
+def _xtb_optimize_raw(
+    numbers: np.ndarray,
+    positions_ang: np.ndarray,
+    charge: float = 0.0,
+    uhf: int = 0,
+    max_steps: int = 250,
+    grad_tol: float = 1e-3,
+) -> tuple[np.ndarray, float, bool, int]:
+    """
+    Generalized version of _xtb_optimize that works on raw (numbers,
+    positions) arrays instead of an RDKit Mol -- needed here because a Cu2+
+    ion bound to a peptide isn't representable as a valid RDKit molecule
+    with proper valence (RDKit isn't built for dative/coordinate metal
+    bonds). GFN2-xTB itself doesn't need an explicit bond graph -- it's a
+    quantum tight-binding method operating directly on atomic numbers and
+    Cartesian coordinates -- so this is a legitimate simplification, not a
+    workaround for a real limitation.
+
+    Can raise tblite.exceptions.TBLiteRuntimeError (SCF non-convergence) --
+    caller is responsible for catching this; it's a genuine, encountered-
+    in-practice failure mode for open-shell transition-metal systems, not
+    an edge case to suppress.
+
+    Returns (positions_opt_angstrom, energy_kcal, converged, n_calls).
+    """
+    numbers = np.asarray(numbers, dtype=int)
+    x0 = np.asarray(positions_ang, dtype=float).flatten() * ANGSTROM_TO_BOHR
+    call_count = [0]
+
+    def energy_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
+        call_count[0] += 1
+        pos  = x.reshape(-1, 3)
+        calc = _XTBCalculator("GFN2-xTB", numbers, pos, charge=charge, uhf=uhf)
+        calc.set("verbosity", 0)
+        res  = calc.singlepoint()
+        return float(res.get("energy")), res.get("gradient").flatten()
+
+    result = _scipy_minimize(
+        energy_grad, x0,
+        method="L-BFGS-B",
+        jac=True,
+        options={"maxiter": max_steps, "gtol": grad_tol, "ftol": 1e-12},
+    )
+
+    pos_opt = result.x.reshape(-1, 3) * BOHR_TO_ANGSTROM
+    energy_kcal = result.fun * HARTREE_TO_KCAL
+    return pos_opt, energy_kcal, result.success, call_count[0]
+
+
+def dock_copper_binding(
+    sequence: str,
+    n_embed: int = 15,
+    max_steps: int = 250,
+    random_seed: int = 42,
+    min_donor_weight: float = 1.5,
+) -> dict:
+    """
+    Dock Cu2+ onto a cyclic peptide candidate and compute a GFN2-xTB
+    binding energy + post-optimization Cu-donor distances. See the module
+    docstring above for full method and limitations before trusting these
+    numbers.
+
+    Skips candidates with no residue scoring >= min_donor_weight for Cu in
+    CHELATION_WEIGHTS (same threshold predict_chelation uses for its
+    geometric bonus) -- nothing meaningful to dock, and reporting a docking
+    attempt anyway would waste minutes of compute for a result the cheap
+    heuristic already told you.
+
+    Returns dict with delta_e_kcal, cu_donor_distances (dict of
+    residue-position -> distance in Angstrom), converged, status.
+    status is one of: 'ok' | 'no_strong_donor' | 'no_rdkit' | 'no_xtb' |
+    'no_smiles' | 'embed_failed' | 'scf_failed' | 'exception'.
+    """
+    if not HAS_RDKIT:
+        return {"status": "no_rdkit", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+    if not HAS_XTB:
+        return {"status": "no_xtb", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+
+    strong_positions = [
+        i for i, aa in enumerate(sequence)
+        if CHELATION_WEIGHTS.get(aa, {}).get("Cu", 0.0) >= min_donor_weight
+    ]
+    if not strong_positions:
+        return {"status": "no_strong_donor", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+
+    smiles, donor_map = build_cyclic_smiles_donor_tagged(sequence)
+    if smiles is None:
+        return {"status": "no_smiles", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return {"status": "no_smiles", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+    mol_h = Chem.AddHs(mol)
+
+    params = AllChem.ETKDGv3()
+    params.randomSeed = random_seed
+    params.useMacrocycleTorsions = len(sequence) >= 8
+    cids = list(AllChem.EmbedMultipleConfs(mol_h, numConfs=n_embed, params=params))
+    if not cids:
+        return {"status": "embed_failed", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+
+    ff_props = AllChem.MMFFGetMoleculeProperties(mol_h)
+    best_e, best_cid = None, None
+    for cid in cids:
+        ff = (AllChem.MMFFGetMoleculeForceField(mol_h, ff_props, confId=cid)
+              if ff_props else AllChem.UFFGetMoleculeForceField(mol_h, confId=cid))
+        if ff is None:
+            continue
+        ff.Minimize()
+        e = ff.CalcEnergy()
+        if best_e is None or e < best_e:
+            best_e, best_cid = e, cid
+    if best_cid is None:
+        return {"status": "embed_failed", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+
+    conf = mol_h.GetConformer(best_cid)
+    numbers = np.array([a.GetAtomicNum() for a in mol_h.GetAtoms()])
+    positions = np.array([
+        [conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z]
+        for i in range(mol_h.GetNumAtoms())
+    ])
+
+    # Donor atom indices restricted to STRONG Cu donors only (not every
+    # tagged donor -- weak ones like Ser/Thr don't get a placement guess).
+    strong_map_nums = {donor_map[i] for i in strong_positions if i in donor_map}
+    donor_atom_idx = [a.GetIdx() for a in mol_h.GetAtoms() if a.GetAtomMapNum() in strong_map_nums]
+    if not donor_atom_idx:
+        return {"status": "no_strong_donor", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+
+    try:
+        _, e_pep, conv_pep, _ = _xtb_optimize_raw(numbers, positions, charge=0.0, uhf=0, max_steps=max_steps)
+    except Exception as exc:
+        log.warning(f"Cu docking: free-peptide xTB failed for {sequence}: {exc}")
+        return {"status": "exception", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+
+    try:
+        calc_cu = _XTBCalculator("GFN2-xTB", np.array([29]), np.array([[0.0, 0.0, 0.0]]),
+                                  charge=2.0, uhf=1)
+        calc_cu.set("verbosity", 0)
+        e_cu = float(calc_cu.singlepoint().get("energy")) * HARTREE_TO_KCAL
+    except Exception as exc:
+        log.warning(f"Cu docking: isolated Cu2+ single-point failed: {exc}")
+        return {"status": "exception", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+
+    donor_centroid = positions[donor_atom_idx].mean(axis=0)
+    overall_centroid = positions.mean(axis=0)
+    direction = donor_centroid - overall_centroid
+    norm = np.linalg.norm(direction)
+    direction = direction / norm if norm > 1e-6 else np.array([1.0, 0.0, 0.0])
+    # ~2.2 A initial guess -- roughly a Cu-donor dative bond length (see the
+    # 1.9-2.3 A range discussed for the Da-yang/Garcia-Raso comparison);
+    # NOT a constraint, just where the unconstrained optimization starts.
+    cu_start = donor_centroid + direction * 2.2
+
+    numbers_complex = np.concatenate([numbers, [29]])
+    positions_complex = np.vstack([positions, cu_start])
+
+    try:
+        pos_complex_opt, e_complex, conv_complex, _ = _xtb_optimize_raw(
+            numbers_complex, positions_complex, charge=2.0, uhf=1, max_steps=max_steps,
+        )
+    except Exception as exc:
+        # Includes tblite.exceptions.TBLiteRuntimeError (SCF non-convergence)
+        # -- a real, encountered-in-practice failure for open-shell Cu2+
+        # systems, reported as a status rather than crashing the batch.
+        log.warning(f"Cu docking: complex optimization failed for {sequence}: {exc}")
+        return {"status": "scf_failed", "delta_e_kcal": None,
+                "cu_donor_distances": None, "converged": None}
+
+    delta_e = e_complex - e_pep - e_cu
+    cu_final_pos = pos_complex_opt[-1]
+
+    donor_distances: dict[str, float] = {}
+    for i in strong_positions:
+        if i not in donor_map:
+            continue
+        map_num = donor_map[i]
+        atom_idx = next((a.GetIdx() for a in mol_h.GetAtoms() if a.GetAtomMapNum() == map_num), None)
+        if atom_idx is None:
+            continue
+        d = float(np.linalg.norm(pos_complex_opt[atom_idx] - cu_final_pos))
+        label = f"{DONOR_LABEL.get(sequence[i], sequence[i])}_pos{i}"
+        donor_distances[label] = round(d, 3)
+
+    return {
+        "status": "ok",
+        "delta_e_kcal": round(delta_e, 2),
+        "cu_donor_distances": donor_distances,
+        "converged": bool(conv_pep and conv_complex),
+    }
+
 
 SCORE_DIMS = ["bn_coverage", "loss_coverage", "intensity_score",
               "y1_absence", "immonium_score"]

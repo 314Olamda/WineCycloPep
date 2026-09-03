@@ -21,6 +21,14 @@
 - Requesting a metal outside `MODELED_METALS` (Fe/Cu/Zn — anything `CHELATION_WEIGHTS` actually has entries for) no longer returns a real-looking `chelation_score = 0.0`. It's now `None`/blank, `chelation_tier` reads `NOT_MODELED` if every requested metal is unmodeled, and a single run-level warning names the unmodeled metal(s) rather than one per candidate.
 - `chelation_report.tsv` gains a `topology` and an `unmodeled_metals` column.
 
+**[Unreleased] — Cu(II) docking + real binding energy (`--dock_copper`)**
+
+New, opt-in, computationally expensive step beyond the existing heuristic score: builds an actual Cu²⁺-peptide complex and geometry-optimizes it with GFN2-xTB (open-shell, charge +2, uhf 1), giving a real ΔE and post-optimization Cu-donor distances instead of a rule-based proximity score. Pre-filtered by the existing heuristic `chelation_score_Cu` (`--dock_copper_min_score`, default 0.30) so expensive docking only runs on candidates already worth it. See the new "Cu(II) docking" section below for full method, empirically-measured cost (~1–5+ min/candidate), and accuracy limitations versus true DFT — this is a fast triage signal, not a substitute for the ab initio calculations in Da-yang et al. 2023 / García-Raso et al. 2001.
+
+- `wine_cyclopep.py`: new `build_cyclic_smiles_donor_tagged()`, `_xtb_optimize_raw()`, `dock_copper_binding()`.
+- `cyclopep_core.py`: `write_all_outputs()` gains `dock_copper`, `dock_copper_min_score`, `dock_copper_max_candidates`; writes `cu_binding_report.tsv` when enabled.
+- `wine_cyclopep_mzml.py`: new `--dock_copper`, `--dock_copper_min_score`, `--dock_copper_max_candidates` CLI flags.
+
 ---
 
 ## 🍷 Where this fits in the Wine Peptidome series
@@ -450,6 +458,32 @@ The pipeline applies a **rule-based donor atom score** that does not require doc
 
 ---
 
+## 🧪 Cu(II) docking + binding energy (opt-in, `--dock_copper`)
+
+The chelation scores above are a fast heuristic — donor weights and sequence proximity, no actual geometry. `--dock_copper` adds a real step beyond that: an actual 3D Cu²⁺-peptide complex, geometry-optimized with GFN2-xTB, giving a genuine binding energy (ΔE) and post-optimization Cu-donor distances — not for every candidate, but for those the cheap heuristic already flags as plausible.
+
+**Method:**
+1. Build the candidate with an RDKit atom-map tag on its actual donor atom (not just "this residue" — the specific imidazole N, thiol S, carboxylate O, etc.), so its 3D position is recoverable after embedding.
+2. Embed + MMFF-minimize a small conformer set, optimize the free peptide alone with GFN2-xTB (charge 0, uhf 0).
+3. Place Cu²⁺ near the centroid of "strong" Cu donors (same ≥ 1.5 threshold the heuristic uses), then optimize the **whole complex** unconstrained with GFN2-xTB at charge +2, uhf 1 (d⁹, S = ½ — one unpaired electron).
+4. Single-point isolated Cu²⁺ energy, same charge/uhf.
+5. `delta_e_kcal = E(complex) − E(peptide) − E(Cu²⁺)` — same subtractive form as Eq. 2 in Da-yang et al. 2023, for a directly *comparable quantity*, though not a comparable *method* (see below).
+
+**Pre-filtering (why this isn't run on every candidate):** gated by `--dock_copper_min_score` (default 0.30) against the heuristic `chelation_score_Cu` already computed for free. Docking a candidate the heuristic already flags as a poor Cu binder wastes real compute for no ranking value. `--dock_copper_max_candidates` caps a run for a quick timing check before committing to a full batch.
+
+**Cost — empirically measured during development, not estimated:** a 4-residue test peptide took ~8 s for the free-peptide optimization and ~28–60 s for the Cu complex (reduced step budget; a full run at the default 250-step budget will take longer). Expect **roughly 1–5+ minutes per candidate**, scaling up for larger rings. Check how many candidates clear your `--dock_copper_min_score` threshold before running a large batch unattended.
+
+**Real limitations — read before ranking on `delta_e_kcal` alone:**
+- **GFN2-xTB is semi-empirical, not DFT.** Its accuracy for open-shell 3d transition-metal coordination is genuinely rougher than the B3LYP/M06-2X calculations in Da-yang et al. 2023 / García-Raso et al. 2001 (hours of DFT compute per structure vs. minutes here). Treat `delta_e_kcal` as a fast triage/ranking signal across your own candidate pool, not a publication-grade binding energy comparable in absolute terms to those papers.
+- **No deprotonation modeling.** The free peptide is built at standard, non-deprotonated protonation. Real Cu²⁺ coordination to a carboxylate or amide often involves deprotonation — not modeled here. Deliberate scope limit, not an oversight.
+- **Single starting geometry.** Only one Cu placement (near the strong-donor centroid) is tried per candidate. A genuinely different, non-obvious binding mode could be missed.
+- **SCF convergence can fail** for open-shell Cu²⁺ systems (encountered directly during development, not a hypothetical) — reported as `status = scf_failed`, not silently retried or hidden.
+- **Always check the `converged` column before trusting a row.** An unconverged optimization (hit the step budget without meeting the gradient tolerance) can leave Cu geometrically adrift rather than in a real coordination pocket — a `converged = False` row's `delta_e_kcal` and distances should be treated with real skepticism, not taken at face value.
+
+`cu_binding_report.tsv`: `sequence`, `topology`, `chelation_score_Cu_heuristic`, `status`, `delta_e_kcal`, `converged`, `cu_donor_distances` (per-donor, Å), `wall_time_s`.
+
+---
+
 ## 📦 Output files
 
 | File | Content |
@@ -458,6 +492,7 @@ The pipeline applies a **rule-based donor atom score** that does not require doc
 | `unique_cyclic_sequences.tsv` | Best hit per canonical cyclic sequence with full statistical annotation, incl. `topology` |
 | `statistical_report.tsv` | Global statistics: T², F(df1,df2), p-value, π₀, n_rejected, decoy pool metrics, per-dimension Mann-Whitney U + BH |
 | `chelation_report.tsv` | Per-sequence chelation scores (Fe/Cu/Zn), donor atoms, chelate ring sizes, Fenton flag, **topology** (drives the donor-distance model used), **unmodeled_metals** (any requested metal not in `MODELED_METALS`) |
+| `cu_binding_report.tsv` *(opt-in, `--dock_copper`)* | Real GFN2-xTB Cu²⁺ binding energy + donor distances for candidates passing the heuristic pre-filter |
 | `bn_ions_detail.tsv` | Per-ion table for top 50 candidates of each branch: `bn_cyclic`/`loss_*` rows (homodetic fragmentation model) or `b1…bn`/`y1…yn` rows (disulfide branch's linear b/y model) — theoretical vs observed m/z, Δ Da, matched flag |
 | `pdb_structures/cyclo_<SEQ>/` | Subdirectory per sequence; one PDB per retained conformer (`conf01.pdb` = global minimum). Not yet populated for disulfide-topology hits — see `conformer_log.tsv`'s `status` column |
 | `conformer_log.tsv` | Per-sequence summary: n_embedded, n_selected, global min energy, xTB status; `status = skipped_3d_disulfide_not_yet_wired` for disulfide-topology candidates |

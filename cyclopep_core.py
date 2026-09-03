@@ -60,6 +60,7 @@ from wine_cyclopep import (
     residue_loss_ions,
     run_statistics,
     predict_chelation,
+    dock_copper_binding,
     generate_conformers,
     MODELED_METALS,
 )
@@ -282,6 +283,9 @@ def write_all_outputs(
     no_xtb: bool = False,
     tol: float = 0.02,
     t0: float | None = None,
+    dock_copper: bool = False,
+    dock_copper_min_score: float = 0.30,
+    dock_copper_max_candidates: int | None = None,
 ) -> dict:
     """
     Writes the same TSV/FASTA/PDB/summary outputs as the original CLI, but
@@ -407,6 +411,59 @@ def write_all_outputs(
             w.writerows(chelation_rows)
         written["chelation_report"] = chel_path
         tables["chelation_report"] = chelation_rows
+
+    # ── Cu(II) docking + binding energy (opt-in, expensive) ─────────────────
+    #
+    # Pre-filtered by the heuristic chelation_score_Cu already computed
+    # above -- docking a candidate the cheap heuristic already flags as a
+    # poor Cu binder wastes real minutes of GFN2-xTB compute for no ranking
+    # value. See dock_copper_binding's docstring in wine_cyclopep.py for
+    # method, cost, and accuracy caveats before relying on these numbers.
+    if dock_copper and chelation_rows:
+        candidates_for_docking = [
+            (row, chel) for row, chel in zip(uniq_rows, chelation_rows)
+            if (chel.get("chelation_score_Cu") or 0.0) >= dock_copper_min_score
+        ]
+        if dock_copper_max_candidates:
+            candidates_for_docking = candidates_for_docking[:dock_copper_max_candidates]
+
+        log.info(
+            f"Cu docking: {len(candidates_for_docking)}/{len(uniq_rows)} candidates "
+            f"pass chelation_score_Cu >= {dock_copper_min_score} -- docking these only."
+        )
+
+        cu_docking_rows = []
+        for i, (row, chel) in enumerate(candidates_for_docking, start=1):
+            seq = row["best_sequence"]
+            t_dock = time.time()
+            result = dock_copper_binding(seq)
+            elapsed = time.time() - t_dock
+            log.info(f"  [{i}/{len(candidates_for_docking)}] {seq}: "
+                     f"status={result['status']} "
+                     f"delta_e={result['delta_e_kcal']} kcal/mol "
+                     f"({elapsed:.0f}s)")
+            cu_docking_rows.append({
+                "sequence": seq,
+                "topology": row.get("topology", "unspecified"),
+                "chelation_score_Cu_heuristic": chel.get("chelation_score_Cu"),
+                "status": result["status"],
+                "delta_e_kcal": result["delta_e_kcal"],
+                "converged": result["converged"],
+                "cu_donor_distances": (
+                    "; ".join(f"{k}={v}A" for k, v in result["cu_donor_distances"].items())
+                    if result["cu_donor_distances"] else ""
+                ),
+                "wall_time_s": round(elapsed, 1),
+            })
+
+        if cu_docking_rows:
+            cu_path = out_dir / "cu_binding_report.tsv"
+            with open(cu_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=list(cu_docking_rows[0].keys()), delimiter="\t")
+                w.writeheader()
+                w.writerows(cu_docking_rows)
+            written["cu_binding_report"] = cu_path
+            tables["cu_binding_report"] = cu_docking_rows
 
     # ── bn ion detail (top 50), reusing stored _mz/_int — no re-read needed ─
     # bn_ions_all_rotations assumes the homodetic head-to-tail fragment

@@ -181,6 +181,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--metals", type=str, default="Fe,Cu,Zn")
     p.add_argument("--n_decoys", type=int, default=100)
     p.add_argument("--fdr_alpha", type=float, default=0.05)
+    p.add_argument("--dock_copper", action="store_true",
+                   help="Dock Cu2+ onto candidates and compute a GFN2-xTB binding "
+                        "energy + donor distances (cu_binding_report.tsv). Expensive "
+                        "(~1-5+ min per candidate) -- pre-filtered by "
+                        "--dock_copper_min_score. See README for method/accuracy caveats.")
+    p.add_argument("--dock_copper_min_score", type=float, default=0.30,
+                   help="Only dock candidates with heuristic chelation_score_Cu >= this.")
+    p.add_argument("--dock_copper_max_candidates", type=int, default=None,
+                   help="Cap the number of candidates docked, for a quick test of runtime "
+                        "before committing to a full batch.")
     return p.parse_args()
 
 
@@ -210,12 +220,32 @@ def main() -> None:
     t0 = time.time()
     spectra_iter = iter_mzml_ms2_spectra(mzml_path, top_peaks=args.top_peaks)
 
+    # Without this, a file with tens of thousands of MS2 spectra runs
+    # completely silently between the startup log lines and the final
+    # summary -- indistinguishable from a hang for anything but a quick
+    # test file. progress_cb already existed in cyclopep_core.py (used by
+    # streamlit_app.py's progress bar) but was never wired up here.
+    # n_total_est is max_spectra, which is usually None (no --max_spectra
+    # set) -- reported as "?" in that case rather than a fabricated total.
+    _progress_every = 500
+    _t_progress_start = time.time()
+
+    def _cb(n_done: int, n_est: int | None) -> None:
+        if n_done % _progress_every != 0:
+            return
+        elapsed = time.time() - _t_progress_start
+        rate = n_done / elapsed if elapsed > 0 else 0.0
+        total_str = str(n_est) if n_est else "?"
+        log.info(f"  ... searched {n_done}/{total_str} spectra "
+                 f"({rate:.0f}/s, {elapsed:.0f}s elapsed)")
+
     all_candidates, seen_canonical, n_seen, n_searched = core.find_all_cyclic_candidates(
         spectra_iter,
         min_aa=args.min_aa, max_aa=args.max_aa, mass_max=args.mass_max,
         tol=args.tol, min_score=args.min_score, max_perms=args.max_perms,
         allowed_aa=allowed_aa, hint_sequences=hint_sequences, max_spectra=args.max_spectra,
         search_disulfide=not args.no_disulfide,
+        progress_cb=_cb,
     )
     log.info(f"Spectra searched: {n_searched}/{n_seen} | Candidates found: {len(all_candidates)} "
               f"| Unique cyclic sequences: {len(seen_canonical)}")
@@ -224,6 +254,15 @@ def main() -> None:
         log.warning("No cyclic peptide candidates found. Try lowering --min_score or widening --tol.")
         return
 
+    if args.dock_copper:
+        log.warning(
+            "--dock_copper is on: each qualifying candidate costs roughly 1-5+ minutes "
+            "of GFN2-xTB compute (empirically measured during development, small test "
+            "peptides). Consider --dock_copper_max_candidates for a first run if you "
+            "don't have a sense of how many candidates will pass "
+            f"--dock_copper_min_score {args.dock_copper_min_score} yet."
+        )
+
     result = core.write_all_outputs(
         all_candidates, seen_canonical, out_dir,
         sample_name=mzml_path.stem, n_spectra=n_seen, n_searched=n_searched,
@@ -231,6 +270,9 @@ def main() -> None:
         do_conformers=not args.no_conformers, n_embed=args.n_embed,
         kt_window=args.kt_window, rmsd_thresh=args.rmsd_thresh, no_xtb=args.no_xtb,
         tol=args.tol, t0=t0,
+        dock_copper=args.dock_copper,
+        dock_copper_min_score=args.dock_copper_min_score,
+        dock_copper_max_candidates=args.dock_copper_max_candidates,
     )
     log.info(f"Done in {time.time()-t0:.1f}s — {result['n_candidates']} candidates, "
               f"{result['n_unique']} unique sequences → outputs in: {out_dir}/")
