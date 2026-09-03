@@ -146,6 +146,18 @@ with st.sidebar:
     no_xtb = st.checkbox("Skip GFN2-xTB refinement (MMFF only, faster)", value=True)
     metals = st.text_input("Metals for chelation prediction", "Fe,Cu,Zn")
 
+    st.header("3b · Cyclization topology")
+    search_disulfide = st.checkbox(
+        "Also search disulfide-bridged (heterodetic) cyclic peptides",
+        value=True,
+        help="Adds a second search pass at a different precursor mass window "
+             "(-2H instead of -H2O) for peptides cyclized solely by a Cys-Cys "
+             "disulfide bridge — invisible to the standard head-to-tail search. "
+             "Roughly doubles search time. Every head-to-tail-mass hit is also "
+             "now checked against side-chain-lactam / thioether / ester "
+             "(depsipeptide) plausibility — see the 'topology' column in results.",
+    )
+
     st.header("4 · FDR statistics")
     n_decoys = st.number_input("Decoys per candidate", 10, 1000, 100)
     fdr_alpha = st.number_input("FDR α", 0.001, 0.5, 0.05, format="%.3f")
@@ -184,10 +196,10 @@ if run_btn:
                 progress.progress(min(n_done / n_est, 1.0), text=f"Searching spectra … {n_done}/{n_est}")
 
         with st.spinner("Running candidate search …"):
-            all_candidates, seen_canonical, n_seen, n_searched = core.find_cyclic_candidates(
+            all_candidates, seen_canonical, n_seen, n_searched = core.find_all_cyclic_candidates(
                 spectra_iter, min_aa=min_aa, max_aa=max_aa, mass_max=mass_max, tol=tol,
                 min_score=min_score, allowed_aa=allowed_aa_clean, hint_sequences=hint_list,
-                max_spectra=(max_spectra or None), progress_cb=_cb,
+                max_spectra=(max_spectra or None), search_disulfide=search_disulfide, progress_cb=_cb,
             )
         progress.empty()
 

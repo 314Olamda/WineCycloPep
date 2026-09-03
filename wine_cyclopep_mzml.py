@@ -174,6 +174,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no_xtb", action="store_true")
     p.add_argument("--no_conformers", action="store_true",
                    help="Skip 3D conformer generation entirely (fastest)")
+    p.add_argument("--no_disulfide", action="store_true",
+                   help="Skip the disulfide-bridged (heterodetic, -2H) search branch — "
+                        "homodetic head-to-tail search only, same as before this feature "
+                        "was added. Roughly halves search time.")
     p.add_argument("--metals", type=str, default="Fe,Cu,Zn")
     p.add_argument("--n_decoys", type=int, default=100)
     p.add_argument("--fdr_alpha", type=float, default=0.05)
@@ -206,11 +210,12 @@ def main() -> None:
     t0 = time.time()
     spectra_iter = iter_mzml_ms2_spectra(mzml_path, top_peaks=args.top_peaks)
 
-    all_candidates, seen_canonical, n_seen, n_searched = core.find_cyclic_candidates(
+    all_candidates, seen_canonical, n_seen, n_searched = core.find_all_cyclic_candidates(
         spectra_iter,
         min_aa=args.min_aa, max_aa=args.max_aa, mass_max=args.mass_max,
         tol=args.tol, min_score=args.min_score, max_perms=args.max_perms,
         allowed_aa=allowed_aa, hint_sequences=hint_sequences, max_spectra=args.max_spectra,
+        search_disulfide=not args.no_disulfide,
     )
     log.info(f"Spectra searched: {n_searched}/{n_seen} | Candidates found: {len(all_candidates)} "
               f"| Unique cyclic sequences: {len(seen_canonical)}")

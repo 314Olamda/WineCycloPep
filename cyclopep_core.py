@@ -62,6 +62,13 @@ from wine_cyclopep import (
     predict_chelation,
     generate_conformers,
 )
+from cyclic_topology import (
+    classify_topology,
+    topology_summary_string,
+    find_disulfide_cyclic_candidates,
+    build_disulfide_smiles,
+    _linear_by_ions,
+)
 
 log = logging.getLogger("cyclopep_core")
 
@@ -169,12 +176,87 @@ def find_cyclic_candidates(
         if best_hit and best_score >= min_score:
             can_key = canonical_cyclic(best_hit["sequence"])
             best_hit["canonical_key"] = can_key
+            # This search branch only ever tests the -H2O mass model, which
+            # is shared by homodetic head-to-tail AND several heterodetic
+            # topologies (side-chain lactam, thioether/lanthionine, ester) —
+            # see cyclic_topology.py's module docstring. Attach every
+            # structurally-plausible hypothesis rather than assuming
+            # head-to-tail just because that's what this branch searches for.
+            # Use the same mass tolerance as the composition search itself —
+            # classify_topology's own default (0.01) is tighter than the
+            # user-configurable search tol and would otherwise mislabel
+            # borderline-but-legitimate hits as "unclassified".
+            topo_hyps = classify_topology(best_hit["sequence"], best_hit["neutral_mass"], tol_da=tol)
+            best_hit["_topology_hypotheses"] = topo_hyps  # non-scalar; kept out of TSV like _mz/_int
+            best_hit["topology"] = topology_summary_string(topo_hyps)
             best_hit["_mz"] = mz_slice.copy()
             best_hit["_int"] = int_slice.copy()
             all_candidates.append(best_hit)
             seen_canonical[can_key].append(idx)
 
     return all_candidates, seen_canonical, n_spectra_seen, n_searched
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  COMBINED SEARCH  — homodetic + heterodetic-disulfide, one pass over spectra
+# ══════════════════════════════════════════════════════════════════════════════
+
+def find_all_cyclic_candidates(
+    spectra: Iterable[dict],
+    *,
+    min_aa: int = 2,
+    max_aa: int = 9,
+    mass_max: float = 1300.0,
+    tol: float = 0.02,
+    min_score: float = 0.10,
+    max_perms: int = 200,
+    allowed_aa: str | None = None,
+    hint_sequences: list[str] | None = None,
+    max_spectra: int | None = None,
+    search_disulfide: bool = True,
+    progress_cb=None,
+) -> tuple[list[dict], dict[str, list], int, int]:
+    """
+    Runs BOTH search branches — the existing -H2O/homodetic-mass search
+    (find_cyclic_candidates, which also now classifies every hit against
+    the mass-degenerate heterodetic hypotheses — side-chain lactam,
+    thioether, ester) AND the new -2H disulfide-only search
+    (cyclic_topology.find_disulfide_cyclic_candidates), which targets a
+    mass window the first branch cannot reach at all.
+
+    `spectra` is materialized to a list once so both branches can iterate
+    it independently — each yielded spectrum dict is already small (top-N
+    peaks only), so this is a modest memory cost even for large runs, unlike
+    holding the raw instrument file itself in memory (which nothing here
+    does — see wine_cyclopep_mzml.py's streaming loader).
+
+    Set search_disulfide=False to reproduce the exact previous behaviour
+    (homodetic branch only) with zero added runtime cost.
+    """
+    spectra_list = list(spectra)
+
+    homodetic_candidates, homodetic_seen, n_seen, n_searched = find_cyclic_candidates(
+        spectra_list, min_aa=min_aa, max_aa=max_aa, mass_max=mass_max, tol=tol,
+        min_score=min_score, max_perms=max_perms, allowed_aa=allowed_aa,
+        hint_sequences=hint_sequences, max_spectra=max_spectra, progress_cb=progress_cb,
+    )
+
+    if not search_disulfide:
+        return homodetic_candidates, homodetic_seen, n_seen, n_searched
+
+    ss_candidates, ss_seen = find_disulfide_cyclic_candidates(
+        spectra_list, min_aa=min_aa, max_aa=max_aa, mass_max=mass_max, tol=tol,
+        min_score=min_score, max_perms=max_perms, allowed_aa=allowed_aa,
+        max_spectra=max_spectra, progress_cb=None,  # progress already reported by branch 1
+    )
+
+    all_candidates = homodetic_candidates + ss_candidates
+    seen_canonical: dict[str, list] = defaultdict(list)
+    for d in (homodetic_seen, ss_seen):
+        for k, v in d.items():
+            seen_canonical[k].extend(v)
+
+    return all_candidates, seen_canonical, n_seen, n_searched
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -234,13 +316,25 @@ def write_all_outputs(
     )
 
     tsv_path = out_dir / "cyclic_candidates.tsv"
-    fields = [k for k in all_candidates[0].keys() if not k.startswith("_")]
+    # Union of keys across BOTH search branches, not just all_candidates[0]'s
+    # keys — the homodetic branch (bn_coverage, loss_coverage, y1_absence,
+    # theo_cyclic_mass, topology, ...) and the disulfide branch (by_coverage,
+    # theo_disulfide_mass, ...) report different scoring dimensions, since
+    # they score genuinely different fragment-ion models. restval="" fills
+    # whichever columns don't apply to a given row's topology.
+    fields: list[str] = []
+    seen_fields: set[str] = set()
+    for c in all_candidates:
+        for k in c.keys():
+            if not k.startswith("_") and k not in seen_fields:
+                seen_fields.add(k)
+                fields.append(k)
     with open(tsv_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore")
+        w = csv.DictWriter(f, fieldnames=fields, delimiter="\t", extrasaction="ignore", restval="")
         w.writeheader()
         w.writerows(all_candidates)
     written["cyclic_candidates"] = tsv_path
-    tables["cyclic_candidates"] = [{k: c[k] for k in fields} for c in all_candidates]
+    tables["cyclic_candidates"] = [{k: c.get(k, "") for k in fields} for c in all_candidates]
 
     stat_path = out_dir / "statistical_report.tsv"
     with open(stat_path, "w", newline="", encoding="utf-8") as f:
@@ -262,13 +356,18 @@ def write_all_outputs(
     for k, c in sorted(best_per_seq.items(), key=lambda x: x[1]["composite"], reverse=True):
         uniq_rows.append({
             "canonical_key": k, "best_sequence": c["sequence"],
+            "topology": c.get("topology", "homodetic_head_to_tail"),
             "n_residues": c["n_residues"], "neutral_mass": c["neutral_mass"],
             "best_score": c["composite"], "confidence": c["confidence"],
             "p_value_empirical": c.get("p_value_empirical", ""),
             "p_adj_BH": c.get("p_adj_BH", ""), "q_storey": c.get("q_storey", ""),
             "rejected_BH": c.get("rejected_BH", ""), "stat_note": c.get("stat_note", ""),
-            "n_spectra": len(seen_canonical[k]), "mass_error_ppm": c["mass_error_ppm"],
-            "bn_coverage": c["bn_coverage"], "loss_coverage": c["loss_coverage"],
+            "n_spectra": len(seen_canonical[k]), "mass_error_ppm": c.get("mass_error_ppm", ""),
+            # bn/loss coverage only apply to the homodetic branch's fragment
+            # model; by_coverage is the disulfide branch's equivalent —
+            # surface whichever this candidate actually has.
+            "bn_coverage": c.get("bn_coverage", ""), "loss_coverage": c.get("loss_coverage", ""),
+            "by_coverage": c.get("by_coverage", ""),
         })
 
     uniq_path = out_dir / "unique_cyclic_sequences.tsv"
@@ -292,8 +391,13 @@ def write_all_outputs(
         tables["chelation_report"] = chelation_rows
 
     # ── bn ion detail (top 50), reusing stored _mz/_int — no re-read needed ─
+    # bn_ions_all_rotations assumes the homodetic head-to-tail fragment
+    # model (ring-opens at every position) — meaningless for the disulfide
+    # branch, which fragments as a fixed-order linear b/y series instead, so
+    # skip those candidates here (their ion-level detail below).
     ion_rows = []
-    for c in all_candidates[:50]:
+    homodetic_top50 = [c for c in all_candidates if c.get("topology") != "heterodetic_disulfide_bridge"][:50]
+    for c in homodetic_top50:
         seq = c["sequence"]
         mz_slice, int_slice = spectrum_arrays.get(id(c), (np.array([]), np.array([])))
         for bn_mz in bn_ions_all_rotations(seq, charge=1):
@@ -314,6 +418,22 @@ def write_all_outputs(
                 "theo_mz": loss_mz, "obs_mz": round(obs_mz, 5) if obs_mz else "",
                 "matched": matched, "delta_da": round(obs_mz - loss_mz, 4) if obs_mz else "",
             })
+    ss_top50 = [c for c in all_candidates if c.get("topology") == "heterodetic_disulfide_bridge"][:50]
+    for c in ss_top50:
+        seq = c["sequence"]
+        mz_slice, int_slice = spectrum_arrays.get(id(c), (np.array([]), np.array([])))
+        b_ions, y_ions = _linear_by_ions(seq, charge=1)
+        for label, theo_mz in [(f"b{i+1}", mz) for i, mz in enumerate(b_ions)] + \
+                               [(f"y{i+1}", mz) for i, mz in enumerate(y_ions)]:
+            hits = np.where(np.abs(mz_slice - theo_mz) <= tol)[0]
+            matched = len(hits) > 0
+            obs_mz = float(mz_slice[hits[0]]) if matched else None
+            ion_rows.append({
+                "spectrum_idx": c["spectrum_idx"], "sequence": seq, "ion_type": label,
+                "theo_mz": theo_mz, "obs_mz": round(obs_mz, 5) if obs_mz else "",
+                "matched": matched, "delta_da": round(obs_mz - theo_mz, 4) if obs_mz else "",
+            })
+
     if ion_rows:
         ion_path = out_dir / "bn_ions_detail.tsv"
         with open(ion_path, "w", newline="", encoding="utf-8") as f:
@@ -338,6 +458,21 @@ def write_all_outputs(
         do_xtb = HAS_XTB and not no_xtb
         for row in uniq_rows:
             seq = row["best_sequence"]
+            if row.get("topology") == "heterodetic_disulfide_bridge":
+                # generate_conformers() embeds via build_cyclic_smiles, which
+                # is homodetic-only (head-to-tail ring). Wiring the
+                # disulfide-specific build_disulfide_smiles() through the
+                # same embedding/MMFF/xTB pipeline is a real follow-on task,
+                # not a one-line swap — skip 3D generation here rather than
+                # silently building the wrong topology's structure.
+                conformer_log.append({
+                    "sequence": seq, "n_residues": row["n_residues"], "neutral_mass": row["neutral_mass"],
+                    "smiles": build_disulfide_smiles(seq) or "N/A",
+                    "status": "skipped_3d_disulfide_not_yet_wired",
+                    "n_embedded": 0, "n_selected": 0, "global_min_mmff": "",
+                    "xtb_used": False, "n_pdb_written": 0,
+                })
+                continue
             conf_subdir = pdb_dir / f"cyclo_{seq}"
             conf_subdir.mkdir(exist_ok=True)
             result = generate_conformers(
@@ -395,6 +530,12 @@ def write_all_outputs(
     for tier in ["HIGH", "MEDIUM", "LOW", "VERY_LOW"]:
         n = sum(1 for r in uniq_rows if r["confidence"] == tier)
         summary_lines.append(f"  {tier:<10}: {n}")
+    summary_lines.append("\nTopology (homodetic vs. heterodetic-plausible):")
+    topo_counts: dict[str, int] = {}
+    for r in uniq_rows:
+        topo_counts[r.get("topology", "unclassified")] = topo_counts.get(r.get("topology", "unclassified"), 0) + 1
+    for topo, n in sorted(topo_counts.items(), key=lambda x: -x[1]):
+        summary_lines.append(f"  {topo:<45}: {n}")
     summary_lines.append("\nTop 10 candidates:")
     for row in uniq_rows[:10]:
         summary_lines.append(
