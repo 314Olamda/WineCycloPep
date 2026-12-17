@@ -8,7 +8,6 @@
 [![alphatims](https://img.shields.io/badge/alphatims-1.1%2B-003087)](https://github.com/MannLabs/alphatims)
 [![tblite](https://img.shields.io/badge/tblite-GFN2--xTB-8B0000)](https://github.com/tblite/tblite)
 [![ORCID](https://img.shields.io/badge/ORCID-0000--0002--7720--3733-a6ce39?logo=orcid)](https://orcid.org/0000-0002-7720-3733)
-[![Dataset DOI](https://img.shields.io/badge/Dataset%20DOI-10.5281%2Fzenodo.24541352-1682D4)](https://doi.org/10.5281/zenodo.24541352)
 
 ---
 
@@ -66,7 +65,7 @@ They matter because:
 - **SO₂ alternative potential** — metal chelation + radical scavenging from a single stable cyclic scaffold supports the PROPEPT research hypothesis
 - **CRISPR engineering target** — defined cyclic scaffolds with predicted bioactivity are prime candidates for CRISPR-directed overproduction in engineered yeast
 
-By default the pipeline searches **2–9 residues** within a **≤ 1300 Da mass window** (adjustable with `--min_aa`, `--max_aa` and `--mass_max`), including all known biologically active diketopiperazines, cyclic tripeptides, and tetrapeptides from yeast metabolism.
+The **≤ 1300 Da mass window** covers 2–10 residue cyclic peptides including all known biologically active diketopiperazines, cyclic tripeptides, and tetrapeptides from yeast metabolism.
 
 ---
 
@@ -137,10 +136,12 @@ graph TD
 ---
 
 ## ⚡ Quick start
-**Interactive demo:** [`WineCycloPep_example.ipynb`](WineCycloPep_example.ipynb)
+**Interactive demo:** [`examples/WineCycloPep_example.ipynb`](examples/WineCycloPep_example.ipynb)
+[
 
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/314Olamda/WineCycloPep/blob/main/WineCycloPep_example.ipynb)
+![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)
 
+](https://colab.research.google.com/github/314Olamda/WineCycloPep/blob/main/examples/WineCycloPep_example.ipynb)
 ```bash
 # 1. Clone
 git clone https://github.com/314Olamda/WineCycloPep.git
@@ -498,14 +499,6 @@ The chelation scores above are a fast heuristic — donor weights and sequence p
 | `conformer_detail.tsv` | Per-conformer: MMFF energy, xTB energy, ΔE, Boltzmann weight, convergence |
 | `cyclic_candidates.fasta` | FASTA of unique sequences → feed into ColabFold / ESMFold |
 | `pipeline_summary.txt` | Run statistics, confidence and FDR distribution, **topology breakdown**, top 10 table |
-
----
-
-## 🗂️ Related dataset
-
-Giménez-Gil, P. (2026). *Short non-tryptic peptides from wine lees: raw LC-MS/MS data and blind query set for de novo sequencing benchmarking.* Zenodo. [10.5281/zenodo.24541352](https://doi.org/10.5281/zenodo.24541352) (this DOI always points to the latest version).
-
-The record is public, but its files are **restricted**. To ask for access, contact the author (see [Author](#-author)) and say briefly what you want to use them for. You do not need the dataset to try the pipeline: the example notebook uses synthetic data.
 
 ---
 
